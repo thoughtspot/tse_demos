@@ -7,18 +7,11 @@
 // Each question is routed (via routeMessage): general SalesSpot questions
 // (what/how/docs/business) are answered as text with documentation links here
 // in the pane; data/analytics questions drive the Spotter canvas via
-// HostEvent.SpotterSearch.
-//
-// Spotter usage limits (SDK 1.53+, ThoughtSpot 26.11+): Spotter meters each data
-// question against the user's usage pool (default limit 4, warning 3, set from
-// the profile menu). Spotter's own counter sits in its hidden input bar, so the
-// pane header shows the count and a SalesSpot banner covers warning and limit.
-// At the limit, data questions open the pricing page instead of running. With no
-// pool, the pricing page still opens on the 3rd question.
+// HostEvent.SpotterSearch. After the 2nd question a pervasive trial modal appears.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { SpotterEmbed, useEmbedRef } from '@thoughtspot/visual-embed-sdk/react';
-import { HostEvent, SpotterUsageCounterDisplayMode } from '@thoughtspot/visual-embed-sdk';
-import { Wand2, ArrowUp, PlayCircle, Sparkles, ExternalLink, X, ArrowRight } from 'lucide-react';
+import { HostEvent } from '@thoughtspot/visual-embed-sdk';
+import { Wand2, ArrowUp, PlayCircle, Sparkles, ExternalLink } from 'lucide-react';
 import {
   WORKSHEET_ID,
   SPOTTER_EMBED_FLAGS,
@@ -27,8 +20,7 @@ import {
   SALESSPOT_VIDEO_URL,
   HIDE_SPOTTER_INPUT_RULES,
 } from '../config';
-import { tsCustomizations, getUsagePool, UsagePoolState, POOL_CHANGED } from '../lib/thoughtspot';
-import { useAuth } from '../context/AuthContext';
+import { tsCustomizations } from '../lib/thoughtspot';
 import { routeMessage, ChatTurn, DocLink } from '../lib/chatbot';
 import { useTheme } from '../context/ThemeContext';
 import SalesSpotLogo from '../components/SalesSpotLogo';
@@ -72,23 +64,6 @@ export default function AskSalesSpot() {
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [trialOpen, setTrialOpen] = useState(false);
-  const { username, password } = useAuth();
-  // Spotter usage pool: drives the pane counter, the banner and the limit gate.
-  const [pool, setPool] = useState<UsagePoolState | null>(null);
-  const [bannerDismissed, setBannerDismissed] = useState(false);
-  const [unlimited, setUnlimited] = useState(false);
-  const loadPool = useCallback(async () => {
-    try {
-      const p = await getUsagePool(username, password);
-      setPool((prev) => {
-        // A new threshold re-shows a dismissed banner.
-        if (prev && (prev.isAtWarning !== p.isAtWarning || prev.isAtLimit !== p.isAtLimit)) setBannerDismissed(false);
-        return p;
-      });
-    } catch (e: any) {
-      console.debug('[usage-pool] unavailable:', e.message);
-    }
-  }, [username, password]);
   // Glow the Spotter canvas ONLY while a data question is actually running
   // through Spotter (the analytics route). Not for FAQ/text answers, where
   // Spotter is never invoked. Cleared when the answer renders (onData) or by a
@@ -126,9 +101,7 @@ export default function AskSalesSpot() {
   const onData = useCallback(() => {
     if (glowTimer.current) window.clearTimeout(glowTimer.current);
     setSpotterActive(false);
-    // Spotter debits the pool server-side; re-read it once the answer lands.
-    loadPool();
-  }, [loadPool]);
+  }, []);
 
   // Readiness gate. subscribedEvent(SpotterSearch) fires once the embedded app
   // has registered the SpotterSearch handler — the earliest point a trigger is
@@ -152,31 +125,6 @@ export default function AskSalesSpot() {
   }, [theme, spotterRef, runSpotterQuery]);
 
   useEffect(() => {
-    loadPool();
-    // Backstop: Spotter debits the pool server-side, so keep the count in step.
-    const t = window.setInterval(loadPool, 8000);
-    return () => window.clearInterval(t);
-  }, [loadPool]);
-
-  // The profile menu changed the pool: refresh Spotter's limit and the banner.
-  useEffect(() => {
-    const onChanged = () => {
-      (spotterRef.current as any)?.trigger(HostEvent.SpotterRefreshUsageLimit);
-      setBannerDismissed(false);
-      loadPool();
-    };
-    window.addEventListener(POOL_CHANGED, onChanged);
-    return () => window.removeEventListener(POOL_CHANGED, onChanged);
-  }, [loadPool, spotterRef]);
-
-  const onQuery = useCallback(() => {
-    window.setTimeout(loadPool, 1500);
-    window.setTimeout(loadPool, 5000);
-  }, [loadPool]);
-  const onUpgrade = useCallback(() => setTrialOpen(true), []);
-  const metered = !!pool?.hasPool && !unlimited;
-
-  useEffect(() => {
     bodyRef.current?.scrollTo({ top: bodyRef.current.scrollHeight, behavior: 'smooth' });
   }, [narrative, loading]);
 
@@ -190,14 +138,7 @@ export default function AskSalesSpot() {
     setLoading(true);
     try {
       const result = await routeMessage(history, q);
-      if (result.kind === 'analytics' && metered && pool?.isAtLimit) {
-        // Out of questions: Spotter would refuse it, so open the pricing page.
-        setNarrative((n) => [...n, {
-          role: 'assistant',
-          text: `You've used all ${pool.limit} SalesSpot AI questions on the trial. Upgrade to keep charting your data.`,
-        }]);
-        setTrialOpen(true);
-      } else if (result.kind === 'analytics') {
+      if (result.kind === 'analytics') {
         // Data question → drive the Spotter canvas, note the preamble in the pane.
         setCurrentQuery(result.query);
         // Spotter is genuinely being invoked -> glow the canvas until it answers.
@@ -223,20 +164,13 @@ export default function AskSalesSpot() {
     } finally {
       setLoading(false);
     }
-    // No usage pool: show the trial prompt exactly once, on the 3rd question.
-    if (!pool?.hasPool && nextCount === 3) setTrialOpen(true);
+    // Show the trial prompt exactly once — on the 3rd question, never again.
+    if (nextCount === 3) setTrialOpen(true);
   }
 
   const askedCount = narrative.filter((t) => t.role === 'user').length;
   const lastUserIdx = narrative.map((t) => t.role).lastIndexOf('user');
-  const remaining = metered && pool?.limit != null
-    ? Math.max(0, pool.limit - pool.usage)
-    : Math.max(0, SALESSPOT_TRIAL_QUESTIONS - askedCount);
-  const banner: 'warning' | 'limit' | null =
-    !metered || bannerDismissed ? null
-    : pool!.isAtLimit ? 'limit'
-    : pool!.isAtWarning ? 'warning'
-    : null;
+  const remaining = Math.max(0, SALESSPOT_TRIAL_QUESTIONS - askedCount);
 
   return (
     <div className="tab-ask">
@@ -265,45 +199,12 @@ export default function AskSalesSpot() {
                 </div>
               </div>
             )}
-            {banner && (
-              // Before the embed: `.sl-ai-canvas > div:last-child` sizes the Spotter wrapper.
-              <aside className={`ss-usage-banner is-${banner}`} role="status">
-                <span className="ss-usage-banner-mark"><Sparkles size={18} /></span>
-                <div className="ss-usage-banner-copy">
-                  <strong>
-                    {banner === 'limit'
-                      ? `You've used all ${pool?.limit} SalesSpot AI questions`
-                      : `${remaining} SalesSpot AI question${remaining === 1 ? '' : 's'} left`}
-                  </strong>
-                  <span>
-                    {banner === 'limit'
-                      ? 'Upgrade to Premium to keep asking about your pipeline, cadences and reps.'
-                      : 'Go Premium for unlimited questions across your whole revenue team.'}
-                  </span>
-                </div>
-                <button className="ss-usage-banner-cta" onClick={() => setTrialOpen(true)}>
-                  Upgrade to Premium <ArrowRight size={15} />
-                </button>
-                <button className="ss-usage-banner-close" onClick={() => setBannerDismissed(true)} aria-label="Dismiss">
-                  <X size={16} />
-                </button>
-              </aside>
-            )}
             <Spotter
               key={theme}
               ref={spotterRef}
               worksheetId={WORKSHEET_ID}
               hideSampleQuestions
               onData={onData}
-              spotterUsageLimitConfig={{
-                isEnabled: true,
-                isUpgradeButtonVisible: true,
-                isWarningBannerEnabled: false,
-                isLimitBannerEnabled: false,
-                usageCounterDisplayMode: SpotterUsageCounterDisplayMode.AlwaysVisible,
-              }}
-              onSpotterUsageLimitUpgrade={onUpgrade}
-              onSpotterQueryTriggered={onQuery}
               frameParams={{ width: '100%', height: '100%' }}
               customizations={tsCustomizations(theme, true, HIDE_SPOTTER_INPUT_RULES)}
               {...SPOTTER_EMBED_FLAGS}
@@ -318,11 +219,6 @@ export default function AskSalesSpot() {
               <Wand2 size={18} />
               <span>SalesSpot AI</span>
             </div>
-            {metered && pool?.limit != null && (
-              <span className={`ss-usage-chip${pool.isAtLimit ? ' is-limit' : pool.isAtWarning ? ' is-warn' : ''}`}>
-                {pool.usage} / {pool.limit} questions
-              </span>
-            )}
           </div>
 
           <div className="sl-ai-pane-body" ref={bodyRef}>
@@ -399,16 +295,7 @@ export default function AskSalesSpot() {
         </div>
       </div>
 
-      <TrialModal
-        open={trialOpen}
-        remaining={remaining}
-        onClose={() => setTrialOpen(false)}
-        // Demo upgrade: no billing backend, so lift the limit for this session only.
-        onPaid={() => {
-          setUnlimited(true);
-          (spotterRef.current as any)?.trigger(HostEvent.SpotterRefreshUsageLimit, { isUnlimited: true });
-        }}
-      />
+      <TrialModal open={trialOpen} remaining={remaining} onClose={() => setTrialOpen(false)} />
     </div>
   );
 }

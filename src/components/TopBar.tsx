@@ -17,7 +17,6 @@ import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useTier } from '../context/TierContext';
 import SalesSpotLogo from './SalesSpotLogo';
-import UsagePoolMenu from './UsagePoolMenu';
 
 export type TabId = 'home' | 'my-analytics' | 'analytics' | 'cadences' | 'signals' | 'ask';
 
@@ -136,12 +135,6 @@ export default function TopBar({ active, onChange }: Props) {
           <ChevronDown size={16} />
           {menuOpen && (
             <div className="topbar-menu">
-              {tier === 'premium' && (
-                <>
-                  <UsagePoolMenu />
-                  <div className="topbar-menu-sep" />
-                </>
-              )}
               <button className="topbar-menu-item" onClick={logout}>
                 <LogOut size={15} />
                 Sign out
