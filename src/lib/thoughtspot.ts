@@ -617,3 +617,85 @@ export async function fetchCadences(
 
   return { column: cadenceCol, cadences };
 }
+
+// ---------------------------------------------------------------------------
+// Spotter usage pool (demo control in the profile menu, used by the Ask SalesSpot tab). Spotter only draws
+// its usage counter for a user mapped to a pool; these read and set the signed-in
+// user's USER pool. The update needs cluster-level ADMINISTRATION and ThoughtSpot
+// 26.11.0.cl+. https://developers.thoughtspot.com/docs/spotter-usage-limits
+// ---------------------------------------------------------------------------
+/** Default question limit for a new pool; the warning banner shows one question before it. */
+export const POOL_DEFAULT_LIMIT = 4;
+export const poolWarningFor = (limit: number) => Math.max(1, limit - 1);
+
+/** Window event fired after the pool is created, resized or reset. */
+export const POOL_CHANGED = 'salesspot:usage-pool-changed';
+export const announcePoolChange = () => window.dispatchEvent(new Event(POOL_CHANGED));
+
+export interface UsagePoolState {
+  userId: string;
+  hasPool: boolean;
+  usage: number;
+  limit: number | null;
+  isAtWarning: boolean;
+  isAtLimit: boolean;
+}
+
+async function usageApi(username: string, password: string, method: 'GET' | 'POST', path: string, body?: unknown) {
+  await ensureRestSession(username, password);
+  const res = await fetch(`${THOUGHTSPOT_HOST}/api/rest/2.0/${path}`, {
+    method,
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    const why =
+      res.status === 404 ? 'this cluster has no Spotter usage limits (needs 26.11.0.cl+)'
+      : res.status === 403 ? 'your user lacks cluster-level ADMINISTRATION'
+      : res.status === 400 ? 'the cluster already meters by group or Org'
+      : 'request failed';
+    throw new Error(`${res.status}: ${why}. ${text.slice(0, 160)}`);
+  }
+  return text ? JSON.parse(text) : null;
+}
+
+export async function getUsagePool(username: string, password: string): Promise<UsagePoolState> {
+  const me = await usageApi(username, password, 'GET', 'auth/session/user');
+  const raw = await usageApi(username, password, 'GET', `ai/usage-data/user?user_identifier=${encodeURIComponent(me.id)}`);
+  console.debug('[usage-pool] ai/usage-data/user ->', raw);
+  // The Beta response may be wrapped or camelCased: find the object carrying the totals.
+  const find = (o: any, depth = 0): any => {
+    if (!o || typeof o !== 'object' || depth > 4) return null;
+    if ('total_usage' in o || 'totalUsage' in o || 'total_limit' in o || 'totalLimit' in o) return o;
+    for (const v of Object.values(o)) {
+      const hit = find(v, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const u = find(raw) ?? {};
+  const pick = (...keys: string[]) => keys.map((k) => u[k]).find((v) => v !== undefined && v !== null);
+  const pools: any[] = pick('pools') ?? [];
+  const usage = Number(pick('total_usage', 'totalUsage') ?? 0);
+  const limitRaw = pick('total_limit', 'totalLimit');
+  const limit = limitRaw == null ? null : Number(limitRaw);
+  const warningRaw = pools.map((p) => p?.warning_limit ?? p?.warningLimit).find((v) => v != null);
+  const isAtLimit = !!(pick('is_at_limit', 'isAtLimit') ?? (limit != null && usage >= limit));
+  const isAtWarning = !!(pick('is_at_warning', 'isAtWarning') ?? (warningRaw != null && usage >= Number(warningRaw)));
+  return { userId: me.id, hasPool: pools.length > 0 || limit != null, usage, limit, isAtWarning, isAtLimit };
+}
+
+/** Create or reset the signed-in user's pool: usage back to 0 at the given limit. */
+export async function setUsagePool(
+  username: string,
+  password: string,
+  userId: string,
+  limit: number,
+  warningLimit: number,
+) {
+  await usageApi(username, password, 'POST', 'ai/usage-data/update', {
+    updates: [{ key: { entity_type: 'USER', entity_identifier: userId }, limit, warning_limit: warningLimit, usage: 0 }],
+  });
+}
